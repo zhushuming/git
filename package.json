@@ -1,0 +1,16 @@
+{
+  "name": "senyu-personal-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "daemon": "node daemon.mjs",
+    "test": "node tools/smoke-test.mjs",
+    "test:visual": "node tools/visual-regression.mjs",
+    "roster": "node tools/sync-roster.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

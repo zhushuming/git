@@ -1,0 +1,34 @@
+{
+  "定时清理桌面下载文件": {
+    "type": "agent",
+    "reason": "请在本机 tools/flow-actions.json 中配置本地脚本路径后再启用"
+  },
+  "旺店通ERP自动审核": {
+    "type": "agent",
+    "reason": "请在本机 tools/flow-actions.json 中配置本地程序路径后再启用"
+  },
+  "数大臣ERP寄修申请审核": {
+    "type": "agent",
+    "reason": "该流程按需由 Agent 执行，本地默认不启动"
+  },
+  "星标用户补发核查": {
+    "type": "agent",
+    "reason": "该流程由定时任务执行，本地默认不启动"
+  },
+  "客服小茗筛选补发会话数据": {
+    "type": "agent",
+    "reason": "该流程按需由 Agent 执行，本地默认不启动"
+  },
+  "飞书云共享文档补发表格": {
+    "type": "agent",
+    "reason": "该流程由定时任务执行，本地默认不启动"
+  },
+  "客户产品需求建议反馈": {
+    "type": "agent",
+    "reason": "该流程由定时任务执行，本地默认不启动"
+  },
+  "产品维修表格反馈": {
+    "type": "agent",
+    "reason": "该流程由定时任务执行，本地默认不启动"
+  }
+}

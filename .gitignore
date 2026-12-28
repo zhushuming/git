@@ -1,0 +1,11 @@
+# 本地工作台运行数据、备份和视觉回归产物
+.data/
+
+# 本地服务日志
+server.log
+server.err.log
+
+# 仅适用于当前电脑的流程执行器和排班数据
+tools/flow-actions.json
+tools/shift-workflows.json
+tools/*.local.json
