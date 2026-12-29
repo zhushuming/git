@@ -56,20 +56,30 @@ try {
   assert(Array.isArray(baseline.flows), 'state 缺少 flows 数组');
 
   const initialHealth = await request('/api/health');
-  assert(initialHealth.status === 200 && initialHealth.body.ok === true && Array.isArray(initialHealth.body.recentEvents), 'GET /api/health 失败');
+  assert(initialHealth.status === 200 && initialHealth.body.ok === true && Array.isArray(initialHealth.body.recentEvents) && Array.isArray(initialHealth.body.recentTestEvents), 'GET /api/health 失败');
+  const testHealthEvent = await request('/api/health', 'POST', {
+    event: 'reconnect',
+    reason: `${marker} isolated health probe`,
+    source: 'smoke-test',
+    testRunId: marker,
+  });
+  assert(testHealthEvent.status === 200 && testHealthEvent.body.recentTestEvents.some(item => item.testRunId === marker), '测试健康事件没有单独保存');
+  assert(!testHealthEvent.body.recentEvents.some(item => item.testRunId === marker), '测试健康事件污染了生产健康历史');
   const healthEvent = await request('/api/health', 'POST', {
     event: 'sync_failure',
     reason: `${marker} health probe`,
+    source: 'smoke-test',
+    testRunId: marker,
   });
-  assert(healthEvent.status === 200 && healthEvent.body.lastSyncFailureAt && healthEvent.body.lastSyncFailureReason.includes(marker), 'POST /api/health 失败');
-  assert(healthEvent.body.recentEvents.some(item => item.event === 'sync_failure' && item.reason.includes(marker)), '健康事件没有进入最近事件列表');
+  assert(healthEvent.status === 200 && healthEvent.body.recentTestEvents.some(item => item.event === 'sync_failure' && item.reason.includes(marker)), 'POST /api/health 测试事件隔离失败');
+  assert(!healthEvent.body.recentEvents.some(item => item.reason.includes(marker)), '测试同步失败污染了生产健康历史');
   assert(healthEvent.body.recentEvents.length <= 50, '最近健康事件超过 50 条上限');
   for (let index = 0; index < 52; index += 1) {
-    const cappedEvent = await request('/api/health', 'POST', { event: 'reconnect', reason: `${marker}-history-${index}` });
+    const cappedEvent = await request('/api/health', 'POST', { event: 'reconnect', reason: `${marker}-history-${index}`, source: 'smoke-test', testRunId: marker });
     assert(cappedEvent.status === 200, '健康事件历史写入失败');
   }
   const cappedHealth = await request('/api/health');
-  assert(cappedHealth.body.recentEvents.length === 50 && cappedHealth.body.recentEvents[0].reason.endsWith('-history-51'), '健康事件历史没有保留最近 50 条');
+  assert(cappedHealth.body.recentTestEvents.length === 50 && cappedHealth.body.recentTestEvents[0].reason.endsWith('-history-51'), '测试健康事件历史没有保留最近 50 条');
   const invalidHealth = await request('/api/health', 'POST', { event: 'unknown' });
   assert(invalidHealth.status === 400 && invalidHealth.body.error === 'invalid_health_event', '非法健康事件没有返回 400');
 
@@ -115,13 +125,21 @@ try {
   const singleFlow = await request('/api/flows/report', 'POST', { name: `${marker}-single`, status: 'warn', summary: '冒烟需处理' });
   assert(singleFlow.status === 200 && singleFlow.body.flow.lastRunTs > 0, 'flows/report 新建失败');
   const updatedFlow = await request('/api/flows/report', 'POST', { name: `${marker}-single`, status: 'ok' });
-  assert(updatedFlow.status === 200 && updatedFlow.body.flow.summary === '已完成', 'flows/report 默认摘要失败');
+  assert(updatedFlow.status === 200 && updatedFlow.body.flow.summary === '已完成' && updatedFlow.body.resolvedActivityCount === 1, 'flows/report 默认摘要或异常自动恢复失败');
+  const resolvedState = (await request('/api/state')).body;
+  const resolvedActivity = resolvedState.activity.find(item => item.flowName === `${marker}-single` && item.flowStatus === 'warn');
+  assert(resolvedActivity?.resolvedAt && resolvedActivity.resolution, '流程成功后异常活动没有写入 resolvedAt');
   const stoppedFlow = await request(`/api/flows/${encodeURIComponent(singleFlow.body.flow.id)}/stop`, 'POST');
   assert(stoppedFlow.status === 200 && stoppedFlow.body.stop.stoppedToday === true, '流程停止失败');
   const resumedFlow = await request(`/api/flows/${encodeURIComponent(singleFlow.body.flow.id)}/resume`, 'POST');
   assert(resumedFlow.status === 200 && resumedFlow.body.stop.stoppedToday === false, '流程恢复失败');
   const invalid = await request('/api/flows/report', 'POST', { name: `${marker}-invalid`, status: 'broken' });
   assert(invalid.status === 400 && invalid.body.error === 'invalid_status', '非法 flow status 没有返回 400');
+
+  const manualFlow = await request('/api/flows/report', 'POST', { name: `${marker}-manual-resolve`, status: 'fail', summary: '等待人工确认' });
+  assert(manualFlow.status === 200 && manualFlow.body.activity?.id, '人工确认测试流程创建失败');
+  const manualResolved = await request(`/api/activity/${encodeURIComponent(manualFlow.body.activity.id)}`, 'PATCH', { resolvedBy: 'smoke-test', resolution: '冒烟测试确认' });
+  assert(manualResolved.status === 200 && manualResolved.body.resolvedAt && manualResolved.body.resolution === '冒烟测试确认', '活动 PATCH 确认状态失败');
 
   const concurrentName = `${marker}-concurrent`;
   const mixed = await Promise.all([

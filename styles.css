@@ -1529,6 +1529,13 @@ body::before {
 .activity-detail-row strong { display: block; margin-bottom: 2px; font-size: 12px; }
 .activity-detail-row p { margin: 0; color: var(--ink-soft); font-size: 12px; line-height: 1.65; word-break: break-word; }
 .table-status.failed { color: #b05c50 !important; background: #fbe5df; }
+.table-status.resolved { color: var(--pine) !important; background: rgba(46, 90, 72, .10); }
+.activity-resolution { display: block; margin-top: 4px; color: var(--pine); font-size: 11px; line-height: 1.5; }
+.activity-resolve-button { margin-left: 8px; padding: 3px 7px; border: 1px solid rgba(46, 90, 72, .28); border-radius: 999px; background: var(--surface); color: var(--pine); font: inherit; font-size: 10px; cursor: pointer; white-space: nowrap; }
+.activity-resolve-button:hover, .activity-resolve-button:focus-visible { background: var(--pine-soft); }
+.flow-freshness { color: var(--ink-faint); font-size: 11px; white-space: nowrap; }
+.flow-freshness.is-stale { color: #b05c50; font-weight: 700; }
+.flow-login-warning { display: inline-flex; align-items: center; margin-left: 8px; padding: 3px 7px; color: #9c6a2d; border-radius: 999px; background: #fbf0dd; font-size: 10px; font-weight: 700; white-space: nowrap; }
 .activity-empty { display: grid; justify-items: center; gap: 5px; padding: 38px 16px; color: var(--ink-soft); text-align: center; font-size: 12px; }
 .activity-empty strong { color: var(--ink); font-family: var(--font-serif); font-size: 16px; font-weight: 600; letter-spacing: .04em; }
 @media (max-width: 640px) {

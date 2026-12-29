@@ -22,6 +22,7 @@ const health = {
   lastSyncFailureAt: null,
   lastSyncFailureReason: '',
   recentEvents: [],
+  recentTestEvents: [],
 };
 const healthEvents = new Set(['sse_disconnect', 'reconnect', 'sync_failure']);
 let healthWriteQueue = Promise.resolve();
@@ -83,11 +84,26 @@ async function atomicWrite(file, value) {
   await rename(temporary, file);
 }
 
+function normalizeWorkspaceRecord(input) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const activity = Array.isArray(source.activity)
+    ? source.activity.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const next = { ...item };
+      if (next.resolvedAt !== undefined && typeof next.resolvedAt !== 'string') delete next.resolvedAt;
+      if (next.resolvedBy !== undefined) next.resolvedBy = String(next.resolvedBy || '').slice(0, 120);
+      if (next.resolution !== undefined) next.resolution = String(next.resolution || '').slice(0, 240);
+      return next;
+    })
+    : [];
+  return { ...source, activity, flows: Array.isArray(source.flows) ? source.flows : [] };
+}
+
 async function load() {
   try {
     const raw = await readFile(dataFile, 'utf8');
     const parsed = JSON.parse(raw);
-    return { ...parsed, flows: Array.isArray(parsed.flows) ? parsed.flows : [] };
+    return normalizeWorkspaceRecord(parsed);
   } catch (error) {
     await mkdir(dataDir, { recursive: true });
     if (error.code === 'ENOENT') {
@@ -112,7 +128,7 @@ async function load() {
     for (const name of backups) {
       try {
         const recovered = JSON.parse(await readFile(join(backupDir, name), 'utf8'));
-        const normalized = { ...recovered, flows: Array.isArray(recovered.flows) ? recovered.flows : [] };
+        const normalized = normalizeWorkspaceRecord(recovered);
         await atomicWrite(dataFile, normalized);
         console.warn(`已从备份恢复工作台：${name}`);
         return normalized;
@@ -135,8 +151,8 @@ let writeQueue = Promise.resolve();
 
 function normalizeHealthRecord(input) {
   const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
-  const recentEvents = Array.isArray(source.recentEvents)
-    ? source.recentEvents
+  const normalizeEventList = (list, fallbackSource) => Array.isArray(list)
+    ? list
       .filter(item => item && typeof item === 'object' && typeof item.event === 'string' && typeof item.at === 'string')
       .map(item => ({
         event: item.event,
@@ -144,6 +160,8 @@ function normalizeHealthRecord(input) {
         reason: String(item.reason || '').slice(0, 240),
         actor: String(item.actor || '').slice(0, 120),
         clientId: String(item.clientId || '').slice(0, 160),
+        source: String(item.source || fallbackSource).slice(0, 120),
+        testRunId: String(item.testRunId || '').slice(0, 160),
       }))
       .slice(-HEALTH_EVENT_LIMIT)
     : [];
@@ -153,7 +171,8 @@ function normalizeHealthRecord(input) {
     lastReconnectAt: typeof source.lastReconnectAt === 'string' ? source.lastReconnectAt : null,
     lastSyncFailureAt: typeof source.lastSyncFailureAt === 'string' ? source.lastSyncFailureAt : null,
     lastSyncFailureReason: String(source.lastSyncFailureReason || '').slice(0, 240),
-    recentEvents,
+    recentEvents: normalizeEventList(source.recentEvents, 'legacy'),
+    recentTestEvents: normalizeEventList(source.recentTestEvents, 'test'),
   };
 }
 
@@ -175,6 +194,7 @@ async function persistHealth() {
     lastSyncFailureAt: health.lastSyncFailureAt,
     lastSyncFailureReason: health.lastSyncFailureReason,
     recentEvents: health.recentEvents.slice(-HEALTH_EVENT_LIMIT),
+    recentTestEvents: health.recentTestEvents.slice(-HEALTH_EVENT_LIMIT),
   });
 }
 
@@ -280,37 +300,52 @@ function requestClientId(request) {
 }
 
 function healthSnapshot() {
+  const activeTestSseConnections = [...sseClientMeta.values()].filter(item => item.source === 'visual-regression' || item.testRunId).length;
   return {
     ok: true,
     serverTime: new Date().toISOString(),
     startedAt: health.startedAt,
     activeSseConnections: clients.size,
+    activeTestSseConnections,
+    activeProductionSseConnections: Math.max(0, clients.size - activeTestSseConnections),
     lastSseConnectAt: health.lastSseConnectAt,
     lastSseDisconnectAt: health.lastSseDisconnectAt,
     lastReconnectAt: health.lastReconnectAt,
     lastSyncFailureAt: health.lastSyncFailureAt,
     lastSyncFailureReason: health.lastSyncFailureReason,
     recentEvents: health.recentEvents.slice(-HEALTH_EVENT_LIMIT).reverse(),
+    recentTestEvents: health.recentTestEvents.slice(-HEALTH_EVENT_LIMIT).reverse(),
   };
 }
 
 function recordHealthEvent(event, reason = '', metadata = {}) {
   const timestamp = new Date().toISOString();
-  if (event === 'sse_connect' || event === 'reconnect') health.lastSseConnectAt = timestamp;
-  if (event === 'sse_disconnect') health.lastSseDisconnectAt = timestamp;
-  if (event === 'reconnect') health.lastReconnectAt = timestamp;
-  if (event === 'sync_failure') {
-    health.lastSyncFailureAt = timestamp;
-    health.lastSyncFailureReason = String(reason || '').slice(0, 240);
-  }
-  health.recentEvents.push({
+  const source = String(metadata.source || 'browser').slice(0, 120);
+  const testRunId = String(metadata.testRunId || '').slice(0, 160);
+  const testEvent = source === 'visual-regression' || Boolean(testRunId);
+  const eventRecord = {
     event,
     at: timestamp,
     reason: String(reason || '').slice(0, 240),
     actor: String(metadata.actor || '').slice(0, 120),
     clientId: String(metadata.clientId || '').slice(0, 160),
-  });
-  health.recentEvents = health.recentEvents.slice(-HEALTH_EVENT_LIMIT);
+    source,
+    testRunId,
+  };
+  if (testEvent) {
+    health.recentTestEvents.push(eventRecord);
+    health.recentTestEvents = health.recentTestEvents.slice(-HEALTH_EVENT_LIMIT);
+  } else {
+    if (event === 'sse_connect' || event === 'reconnect') health.lastSseConnectAt = timestamp;
+    if (event === 'sse_disconnect') health.lastSseDisconnectAt = timestamp;
+    if (event === 'reconnect') health.lastReconnectAt = timestamp;
+    if (event === 'sync_failure') {
+      health.lastSyncFailureAt = timestamp;
+      health.lastSyncFailureReason = String(reason || '').slice(0, 240);
+    }
+    health.recentEvents.push(eventRecord);
+    health.recentEvents = health.recentEvents.slice(-HEALTH_EVENT_LIMIT);
+  }
   return queueHealthPersist().then(() => healthSnapshot());
 }
 
@@ -362,8 +397,33 @@ function flowRunFields(status) {
     const now = Date.now();
     const date = new Date(now);
     const pad = value => String(value).padStart(2, '0');
-    return { lastRun: `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`, lastRunTs: now };
+    const fields = { lastRun: `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`, lastRunTs: now };
+    if (status === 'ok') fields.lastSuccessTs = now;
+    return fields;
   })();
+}
+
+function activityFlowStatus(item) {
+  if (item?.flowStatus) return String(item.flowStatus);
+  const action = String(item?.action || '').trim();
+  if (/^流程需处理「/.test(action)) return 'warn';
+  if (/^(流程失败|执行失败流程)「/.test(action)) return 'fail';
+  if (/^完成流程「/.test(action)) return 'ok';
+  return '';
+}
+
+function resolveFlowActivities(flow, resolvedBy = 'flow-success') {
+  const resolvedAt = new Date().toISOString();
+  let count = 0;
+  for (const item of state.activity || []) {
+    const sameFlow = item && (item.flowId === flow.id || (!item.flowId && item.flowName === flow.name));
+    if (!sameFlow || item.resolvedAt || !['warn', 'fail'].includes(activityFlowStatus(item))) continue;
+    item.resolvedAt = resolvedAt;
+    item.resolvedBy = String(resolvedBy || 'flow-success').slice(0, 120);
+    item.resolution = '后续运行成功，自动恢复';
+    count += 1;
+  }
+  return count;
 }
 
 
@@ -443,6 +503,7 @@ function reportFlow(input) {
   if (input.schedule !== undefined) flow.schedule = input.schedule === true ? '' : String(input.schedule);
   if (input.description !== undefined) flow.description = String(input.description);
   if (input.agent !== undefined && requestedAgent) flow.agent = requestedAgent;
+  const resolvedActivityCount = status === 'ok' ? resolveFlowActivities(flow, agentName) : 0;
   const activity = flowActivityNeeded(status) ? {
     id: newId('ac'),
     agent: agentName,
@@ -467,7 +528,7 @@ function reportFlow(input) {
   }
   state.agents = agents;
   state.activity = activityList;
-  return { flow, activity };
+  return { flow, activity, resolvedActivityCount };
 }
 
 async function readLogDelta(logFile, before) {
@@ -516,6 +577,7 @@ async function finishFlowRun(flowId, status, summary, clientId = '') {
     flow.summary = finalSummary;
     Object.assign(flow, flowRunFields(status));
     const agentName = flow.agent || '客服自动化';
+    if (status === 'ok') resolveFlowActivities(flow, agentName);
     if (flowActivityNeeded(status)) {
       const activity = {
         id: newId('ac'),
@@ -726,6 +788,8 @@ async function handleApi(request, response, url) {
     const snapshot = await recordHealthEvent(input.event, input.reason, {
       actor: requestActor(request),
       clientId: requestClientId(request),
+      source: input.source || request.headers['x-health-source'] || 'browser',
+      testRunId: input.testRunId || request.headers['x-test-run-id'] || '',
     });
     json(response, 200, snapshot);
     return true;
@@ -736,15 +800,17 @@ async function handleApi(request, response, url) {
     response.write(`event: ready\ndata: ${JSON.stringify({ connected: true })}\n\n`);
     clients.add(response);
     const clientId = url.searchParams.get('clientId') || requestClientId(request);
+    const source = String(url.searchParams.get('source') || 'browser').slice(0, 120);
+    const testRunId = String(url.searchParams.get('testRunId') || '').slice(0, 160);
     const wasSeen = Boolean(clientId && seenSseClientIds.has(clientId));
     if (clientId) seenSseClientIds.add(clientId);
-    sseClientMeta.set(response, { clientId });
-    void recordHealthEvent(wasSeen ? 'reconnect' : 'sse_connect', '', { clientId, actor: requestActor(request, 'browser') });
+    sseClientMeta.set(response, { clientId, source, testRunId });
+    void recordHealthEvent(wasSeen ? 'reconnect' : 'sse_connect', '', { clientId, source, testRunId, actor: requestActor(request, 'browser') });
     request.on('close', () => {
       clients.delete(response);
       const metadata = sseClientMeta.get(response) || {};
       sseClientMeta.delete(response);
-      void recordHealthEvent('sse_disconnect', '', { clientId: metadata.clientId || '', actor: requestActor(request, 'browser') });
+      void recordHealthEvent('sse_disconnect', '', { clientId: metadata.clientId || '', source: metadata.source || 'browser', testRunId: metadata.testRunId || '', actor: requestActor(request, 'browser') });
     });
     return true;
   }
@@ -860,7 +926,7 @@ async function handleApi(request, response, url) {
       return report;
     });
     if (result.error) { json(response, result.error === 'invalid_status' ? 400 : 400, { error: result.error }); return true; }
-    json(response, 200, { flow: result.flow, activity: result.activity });
+    json(response, 200, { flow: result.flow, activity: result.activity, resolvedActivityCount: result.resolvedActivityCount || 0 });
     return true;
   }
   const runMatch = url.pathname.match(/^\/api\/flows\/([^/]+)\/run$/);
@@ -919,6 +985,35 @@ async function handleApi(request, response, url) {
     return true;
   }
   const activityMatch = url.pathname.match(/^\/api\/activity\/([^/]+)$/);
+  if (activityMatch && request.method === 'PATCH') {
+    const id = decodeURIComponent(activityMatch[1]);
+    const input = await body(request);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      json(response, 400, { error: 'invalid_payload', message: '请求体必须是 JSON 对象' });
+      return true;
+    }
+    const result = await serializeWrite(async () => {
+      const item = (state.activity || []).find(entry => entry.id === id);
+      if (!item) return { status: 404, error: 'resource_not_found' };
+      if (input.resolved === false) {
+        delete item.resolvedAt;
+        delete item.resolvedBy;
+        delete item.resolution;
+      } else {
+        const timestamp = typeof input.resolvedAt === 'string' && !Number.isNaN(Date.parse(input.resolvedAt))
+          ? input.resolvedAt
+          : new Date().toISOString();
+        item.resolvedAt = timestamp;
+        item.resolvedBy = String(input.resolvedBy || requestActor(request, 'user')).slice(0, 120);
+        item.resolution = String(input.resolution || '人工确认已处理').slice(0, 240);
+      }
+      await save('resolve-activity', requestActor(request), requestClientId(request));
+      return { item };
+    });
+    if (result.error) { json(response, result.status, { error: result.error }); return true; }
+    json(response, 200, result.item);
+    return true;
+  }
   if (activityMatch && request.method === 'DELETE') {
     const id = decodeURIComponent(activityMatch[1]);
     const result = await serializeWrite(async () => {
@@ -975,7 +1070,7 @@ async function handleApi(request, response, url) {
     json(response, 201, item);
     return true;
   }
-  if (url.pathname === '/api' || url.pathname === '/api/') { json(response, 200, { name: '小茗的工作台 API', version: '1.2', resources: ['/api/state', '/api/health', '/api/tasks/:id', '/api/notes/:id', '/api/events', '/api/agents', '/api/flows', '/api/flows/:id', '/api/flows/:id/run', '/api/flows/:id/stop', '/api/flows/:id/resume', '/api/flows/:id/stop-status', '/api/flows/report', '/api/report', '/api/activity/:id'] }); return true; }
+  if (url.pathname === '/api' || url.pathname === '/api/') { json(response, 200, { name: '小茗的工作台 API', version: '1.3', resources: ['/api/state', '/api/health', '/api/tasks/:id', '/api/notes/:id', '/api/events', '/api/agents', '/api/flows', '/api/flows/:id', '/api/flows/:id/run', '/api/flows/:id/stop', '/api/flows/:id/resume', '/api/flows/:id/stop-status', '/api/flows/report', '/api/report', '/api/activity/:id'] }); return true; }
   return false;
 }
 

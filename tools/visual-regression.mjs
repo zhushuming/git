@@ -17,11 +17,12 @@ const taskName = "workbench-visual-regression-${Date.now()}";
 const widths = ${JSON.stringify(widths)};
 const base = ${JSON.stringify(base)};
 const outputDir = ${JSON.stringify(outputDir.replaceAll('\\', '/'))};
+const testRunId = taskName;
 const task = await createTaskSpace(taskName);
 const page = task.page("p1");
 const results = [];
 try {
-  await page.goto(base + "/");
+  await page.goto(base + "/?healthSource=visual-regression&testRunId=" + encodeURIComponent(testRunId));
   // 视觉回归只检查布局，避免排班时段内的喝水/下班提醒遮挡导航点击。
   await page.evaluate(() => localStorage.setItem("workbench:water:enabled", "0"));
   for (const width of widths) {

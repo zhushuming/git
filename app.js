@@ -3,6 +3,13 @@ const HEALTH_STORAGE_KEY = 'senyu-workbench-health-v1';
 const CHANNEL_NAME = 'senyu-workbench';
 const CLIENT_ID = window.crypto?.randomUUID?.() || `workbench-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 const PAGE_AGENT = encodeURIComponent('小茗工作台页面');
+const HEALTH_CONTEXT = (() => {
+  const params = new URLSearchParams(window.location.search);
+  return {
+    source: String(params.get('healthSource') || 'browser').slice(0, 120),
+    testRunId: String(params.get('testRunId') || '').slice(0, 160),
+  };
+})();
 
 const seed = {
   tasks: [
@@ -125,6 +132,43 @@ function latestFlowTime(flow) {
   const match = String(flow.lastRun).match(/(\d{2}:\d{2})$/);
   return match ? match[1] : flow.lastRun;
 }
+
+function flowAgeLabel(ageMs) {
+  const minutes = Math.max(0, Math.floor(ageMs / 60000));
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
+}
+
+function flowFreshnessMeta(flow, now = Date.now()) {
+  const timestamp = Number(flow?.lastRunTs);
+  if (flow?.status === 'running') return { label: '本轮运行中', stale: false };
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return { label: '尚未运行', stale: false };
+  const ageMs = Math.max(0, now - timestamp);
+  const schedule = String(flow.schedule || '');
+  let threshold = 0;
+  if (/每小时|整点/.test(schedule)) threshold = 2.5 * 60 * 60 * 1000;
+  else if (/每日|每天/.test(schedule)) threshold = 36 * 60 * 60 * 1000;
+  else if (/每周/.test(schedule)) threshold = 8 * 24 * 60 * 60 * 1000;
+  else if (/每月/.test(schedule)) threshold = 35 * 24 * 60 * 60 * 1000;
+  return { label: `最近运行 ${flowAgeLabel(ageMs)}`, stale: Boolean(threshold && ageMs > threshold) };
+}
+
+function flowLoginWarning(flow) {
+  const text = `${flow?.summary || ''} ${flow?.description || ''}`;
+  return /登录(?:态)?(?:失效|已过期|过期)|重新登录|登录失败|无法登录/.test(text);
+}
+
+function flowFreshnessMarkup(flow) {
+  const freshness = flowFreshnessMeta(flow);
+  return `<span class="flow-freshness${freshness.stale ? ' is-stale' : ''}">${escapeText(freshness.label)}</span>`;
+}
+
+function flowLoginWarningMarkup(flow) {
+  return flowLoginWarning(flow) ? '<span class="flow-login-warning">需要重新登录</span>' : '';
+}
+
 function flowStatusMarkup(flow) {
   const status = flowStatus(flow.status);
   const key = flowStatusMeta[flow.status] ? flow.status : 'idle';
@@ -172,9 +216,23 @@ function activityFlowMeta(item) {
   return { flowName, flowStatus, manual, verb };
 }
 
-function isPendingFlowActivity(item) {
+function isAttentionFlowActivity(item) {
   const meta = activityFlowMeta(item);
   return Boolean(meta.flowName) && !meta.manual && (meta.flowStatus === 'warn' || meta.flowStatus === 'fail');
+}
+
+function isPendingFlowActivity(item) {
+  return isAttentionFlowActivity(item) && !item?.resolvedAt;
+}
+
+function activityResolutionLabel(item) {
+  if (!item?.resolvedAt) return '';
+  return item.resolution || (item.resolvedBy === 'flow-success' ? '后续成功，已自动恢复' : '已确认处理');
+}
+
+function activityResolveButton(item) {
+  if (!isPendingFlowActivity(item)) return '';
+  return `<button type="button" class="activity-resolve-button" data-action="resolve-activity" data-activity-id="${escapeText(item.id)}">标记已处理</button>`;
 }
 
 function isRoutineFlowActivity(item) {
@@ -255,18 +313,24 @@ function groupActivities(items) {
 function activityItemMarkup(item, groupKey = '') {
   const meta = activityFlowMeta(item);
   if (!groupKey) {
-    return `<div class="table-row"><div><strong>${escapeText(item.agent)}</strong><br><span>${escapeText(item.action)}</span></div><span>${escapeText(activityTypeLabel(item))}</span><span>${escapeText(activityTimeLabel(item))}</span><span class="table-status">已同步</span></div>`;
+    const resolution = activityResolutionLabel(item);
+    const isAttention = isAttentionFlowActivity(item);
+    const status = isAttention ? (resolution || activityFlowStatusLabel(meta.flowStatus)) : '已同步';
+    const statusClass = item.resolvedAt ? 'resolved' : meta.flowStatus === 'fail' ? 'failed' : meta.flowStatus === 'warn' ? 'pending' : '';
+    return `<div class="table-row"><div><strong>${escapeText(item.agent)}</strong><br><span>${escapeText(item.action)}</span>${resolution ? `<small class="activity-resolution">${escapeText(resolution)} · ${escapeText(activityTimeLabel({ ts: Date.parse(item.resolvedAt) }))}</small>` : ''}</div><span>${escapeText(activityTypeLabel(item))}</span><span>${escapeText(activityTimeLabel(item))}</span><span class="table-status ${statusClass}">${escapeText(status)}${activityResolveButton(item)}</span></div>`;
   }
   const statusLabel = activityFlowStatusLabel(meta.flowStatus);
-  const statusClass = meta.flowStatus === 'fail' ? 'failed' : meta.flowStatus === 'warn' ? 'pending' : '';
+  const resolved = Boolean(item.resolvedAt);
+  const statusClass = resolved ? 'resolved' : meta.flowStatus === 'fail' ? 'failed' : meta.flowStatus === 'warn' ? 'pending' : '';
+  const groupStatusLabel = resolved ? activityResolutionLabel(item) : statusLabel;
   return `<details class="activity-group" data-activity-group="${escapeText(groupKey)}"${openActivityGroups.has(groupKey) ? ' open' : ''}>
     <summary class="table-row activity-group-summary">
-      <span class="activity-group-main"><span class="activity-group-title"><strong>${escapeText(meta.flowName)} · ${escapeText(statusLabel)}</strong><span class="activity-count">×${item.__count}</span></span><span class="activity-group-summary-text">${escapeText(activitySummaryText(item))}</span></span>
+      <span class="activity-group-main"><span class="activity-group-title"><strong>${escapeText(meta.flowName)} · ${escapeText(groupStatusLabel)}</strong><span class="activity-count">×${item.__count}</span></span><span class="activity-group-summary-text">${escapeText(activitySummaryText(item))}</span></span>
       <span>流程</span>
       <span>${escapeText(activityTimeLabel(item))}</span>
-      <span class="table-status ${statusClass}">${escapeText(statusLabel)}</span>
+      <span class="table-status ${statusClass}">${escapeText(groupStatusLabel)}${activityResolveButton(item)}</span>
     </summary>
-    <div class="activity-group-detail">${item.__items.map(entry => `<div class="activity-detail-row"><span>${escapeText(activityFullTime(entry))}</span><div><strong>${escapeText(entry.agent)}</strong><p>${escapeText(entry.action)}</p></div></div>`).join('')}</div>
+    <div class="activity-group-detail">${item.__items.map(entry => `<div class="activity-detail-row"><span>${escapeText(activityFullTime(entry))}</span><div><strong>${escapeText(entry.agent)}</strong><p>${escapeText(entry.action)}</p>${entry.resolvedAt ? `<small class="activity-resolution">${escapeText(activityResolutionLabel(entry))}</small>` : activityResolveButton(entry)}</div></div>`).join('')}</div>
   </details>`;
 }
 
@@ -400,7 +464,7 @@ function reportHealthEvent(event, reason = '') {
   return fetch('/api/health', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-agent-name': PAGE_AGENT, 'x-client-id': CLIENT_ID },
-    body: JSON.stringify({ event, reason: String(reason || '').slice(0, 240) }),
+    body: JSON.stringify({ event, reason: String(reason || '').slice(0, 240), source: HEALTH_CONTEXT.source, testRunId: HEALTH_CONTEXT.testRunId }),
   }).then(response => response.ok).catch(() => false);
 }
 
@@ -492,7 +556,9 @@ async function connectServer() {
       markServerOnline();
       applyIncoming(remote);
       closeEventsSource();
-      const events = new EventSource(`/api/events?clientId=${encodeURIComponent(CLIENT_ID)}`);
+      const eventQuery = new URLSearchParams({ clientId: CLIENT_ID, source: HEALTH_CONTEXT.source });
+      if (HEALTH_CONTEXT.testRunId) eventQuery.set('testRunId', HEALTH_CONTEXT.testRunId);
+      const events = new EventSource(`/api/events?${eventQuery.toString()}`);
       eventsSource = events;
       events.addEventListener('ready', () => {
         if (events !== eventsSource) return;
@@ -1058,7 +1124,7 @@ function renderFlowSummary() {
   els.flowSummaryLine.textContent = flows.length ? `共 ${flows.length} 条 · 正常 ${normal} · 需处理 ${needs}${stopped ? ` · 今日已停止 ${stopped}` : ''} · 最近运行 ${latest}` : '还没有流程上报';
   const attention = sortedFlows().filter(flow => ['fail', 'warn', 'running'].includes(flow.status)).slice(0, 3);
   els.flowMiniList.innerHTML = attention.length
-    ? attention.map(flow => `<div class="flow-mini-row"><div>${flowStatusMarkup(flow)}<strong>${escapeText(flow.name)}</strong></div><span>${escapeText(flow.summary || '暂无运行摘要')}</span></div>`).join('')
+    ? attention.map(flow => `<div class="flow-mini-row"><div>${flowStatusMarkup(flow)}<strong>${escapeText(flow.name)}</strong>${flowLoginWarningMarkup(flow)}</div><span>${escapeText(flow.summary || '暂无运行摘要')} · ${flowFreshnessMarkup(flow)}</span></div>`).join('')
     : flows.length ? `<div class="flow-all-clear">暂无异常 · 最近运行 ${escapeText(latest)}</div>` : '';
   els.flowEmptyMini.hidden = flows.length > 0;
 }
@@ -1113,7 +1179,7 @@ function renderFlowsView() {
   if (!flows.length) return `<div class="view-toolbar"><div><p class="panel-kicker">AUTOMATION</p><h2>自动化流程</h2><p>客服自动化流程的运行状态会在这里集中汇报。</p></div></div><div class="flow-empty-state"><span class="callout-icon">▧</span><h3>还没有流程上报</h3><p>运行 <code>node tools/workbench.mjs flow --name "流程名" --status idle</code> 后，流程会显示在这里。</p></div>`;
   const cards = flows.map(flow => {
     const stoppedToday = flowStoppedToday(flow);
-    return `<article class="flow-row${stoppedToday ? ' is-stopped' : ''}" data-flow-id="${escapeText(flow.id)}"><div class="flow-row-main"><div>${flowStatusMarkup(flow)}<h3>${escapeText(flow.name)}</h3></div><div class="flow-row-side"><span class="flow-agent">负责 Agent · ${escapeText(flow.agent || '未指定')}</span>${flowRunButton(flow)}${flowStopButton(flow)}</div></div><div class="flow-row-meta"><span><em class="flow-meta-key">运行时间</em>${escapeText(flow.schedule || '未设置时间')}</span><span><em class="flow-meta-key">最近运行</em>${escapeText(flow.lastRun || '尚未运行')}</span>${stoppedToday ? '<span class="flow-stopped-note"><em class="flow-meta-key">今日状态</em>已停止 · 明日自动恢复</span>' : ''}</div><p class="flow-desc"><span class="flow-desc-tag">用途</span>${escapeText(flow.description || '暂无用途简介')}</p><p class="flow-summary"><span class="flow-meta-key">最近摘要</span>${escapeText(flow.summary || '暂无运行摘要')}</p>${flowLinksMarkup(flow)}${flowHistoryMarkup(flow)}</article>`;
+    return `<article class="flow-row${stoppedToday ? ' is-stopped' : ''}" data-flow-id="${escapeText(flow.id)}"><div class="flow-row-main"><div>${flowStatusMarkup(flow)}<h3>${escapeText(flow.name)}</h3>${flowLoginWarningMarkup(flow)}</div><div class="flow-row-side"><span class="flow-agent">负责 Agent · ${escapeText(flow.agent || '未指定')}</span>${flowRunButton(flow)}${flowStopButton(flow)}</div></div><div class="flow-row-meta"><span><em class="flow-meta-key">运行时间</em>${escapeText(flow.schedule || '未设置时间')}</span><span><em class="flow-meta-key">最近运行</em>${escapeText(flow.lastRun || '尚未运行')} ${flowFreshnessMarkup(flow)}</span>${stoppedToday ? '<span class="flow-stopped-note"><em class="flow-meta-key">今日状态</em>已停止 · 明日自动恢复</span>' : ''}</div><p class="flow-desc"><span class="flow-desc-tag">用途</span>${escapeText(flow.description || '暂无用途简介')}</p><p class="flow-summary"><span class="flow-meta-key">最近摘要</span>${escapeText(flow.summary || '暂无运行摘要')}</p>${flowLinksMarkup(flow)}${flowHistoryMarkup(flow)}</article>`;
   }).join('');
   return `<div class="view-toolbar"><div><p class="panel-kicker">AUTOMATION</p><h2>自动化流程</h2><p>共 ${flows.length} 条 · 正常 ${normal} · 运行中 ${running} · 需处理 ${needs}${stopped ? ` · 今日已停止 ${stopped}` : ''} · 最近运行 ${escapeText(latest)}</p></div></div><div class="flow-table">${cards}</div>`;
 }
@@ -1788,6 +1854,34 @@ async function resumeFlow(id) {
   }
 }
 
+async function resolveActivity(id) {
+  const item = (state.activity || []).find(entry => entry.id === id);
+  if (!item || !isPendingFlowActivity(item)) return;
+  const previous = { resolvedAt: item.resolvedAt, resolvedBy: item.resolvedBy, resolution: item.resolution };
+  item.resolvedAt = new Date().toISOString();
+  item.resolvedBy = 'user';
+  item.resolution = '人工确认已处理';
+  renderAll();
+  try {
+    const response = await fetch(`/api/activity/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-agent-name': PAGE_AGENT, 'x-client-id': CLIENT_ID },
+      body: JSON.stringify({ resolvedAt: item.resolvedAt, resolvedBy: item.resolvedBy, resolution: item.resolution }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.message || payload.error || `标记失败：${response.status}`);
+    Object.assign(item, payload);
+    renderAll();
+    showToast('已标记为处理完成');
+  } catch (error) {
+    if (previous.resolvedAt === undefined) delete item.resolvedAt; else item.resolvedAt = previous.resolvedAt;
+    if (previous.resolvedBy === undefined) delete item.resolvedBy; else item.resolvedBy = previous.resolvedBy;
+    if (previous.resolution === undefined) delete item.resolution; else item.resolution = previous.resolution;
+    renderAll();
+    showToast(error.message || '标记失败');
+  }
+}
+
 function openNoteCard(card) {
   const note = state.notes.find(item => item.id === card?.dataset.noteId);
   if (note) openModal('note', note);
@@ -1815,6 +1909,11 @@ function bindSecondaryActions() {
   els.secondary.querySelectorAll('[data-action="run-flow"]').forEach(button => button.addEventListener('click', () => runFlow(button.dataset.flowId)));
   els.secondary.querySelectorAll('[data-action="stop-flow"]').forEach(button => button.addEventListener('click', () => stopFlow(button.dataset.flowId)));
   els.secondary.querySelectorAll('[data-action="resume-flow"]').forEach(button => button.addEventListener('click', () => resumeFlow(button.dataset.flowId)));
+  els.secondary.querySelectorAll('[data-action="resolve-activity"]').forEach(button => button.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    resolveActivity(button.dataset.activityId);
+  }));
   els.secondary.querySelectorAll('[data-action="roster-month"]').forEach(button => button.addEventListener('click', () => {
     selectedRosterMonth = button.dataset.month;
     renderSecondary('calendar');

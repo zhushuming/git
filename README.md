@@ -48,11 +48,13 @@ Invoke-RestMethod -Method Post `
   -Body '{"title":"新的观察","body":"记录一条来自 agent 的想法","color":"sage","updated":"刚刚"}'
 ```
 
-可用端点包括 `GET /api/state`、`PATCH /api/state`、`GET /api/health`、`POST /api/health`、`GET/PATCH /api/tasks/:id`、`POST /api/tasks`、`GET/PATCH /api/notes/:id`、`POST /api/notes`、`POST /api/events`、`POST /api/agents`、`GET/PATCH /api/flows/:id`、`POST /api/flows`、`POST /api/flows/report`、`DELETE /api/flows/:id`、`DELETE /api/activity/:id` 和 `GET /api/events`。`/api/events` 是 SSE，会在状态变更后推送 `state` 事件。`GET /api/health` 返回服务启动时间、当前 SSE 连接数，以及最近一次 SSE 连接、断线、重连和同步失败时间，还会返回最近 50 条健康事件。健康事件单独持久化在 `.data/health.json`，服务重启后仍可查看上一轮异常的时间、类型和原因。`POST /api/health` 接收 `sse_disconnect`、`reconnect` 或 `sync_failure` 事件，用于补充客户端观测到的异常。
+可用端点包括 `GET /api/state`、`PATCH /api/state`、`GET /api/health`、`POST /api/health`、`GET/PATCH /api/tasks/:id`、`POST /api/tasks`、`GET/PATCH /api/notes/:id`、`POST /api/notes`、`POST /api/events`、`POST /api/agents`、`GET/PATCH /api/flows/:id`、`POST /api/flows`、`POST /api/flows/report`、`DELETE /api/flows/:id`、`PATCH/DELETE /api/activity/:id` 和 `GET /api/events`。`/api/events` 是 SSE，会在状态变更后推送 `state` 事件。`GET /api/health` 返回服务启动时间、当前 SSE 连接数，以及最近一次 SSE 连接、断线、重连和同步失败时间，还会返回最近 50 条生产健康事件和单独保存的测试事件。健康事件单独持久化在 `.data/health.json`，服务重启后仍可查看上一轮异常的时间、类型和原因。`POST /api/health` 接收 `sse_disconnect`、`reconnect` 或 `sync_failure` 事件，可带 `source` 和 `testRunId`，用于把视觉回归、冒烟测试等事件隔离出生产诊断历史。
 
 写入接口会校验必要字段。任务需要 `title`，笔记需要 `title` 和 `body`，日程需要 `time` 和 `title`，Agent 需要 `name`。请求体不是有效 JSON 时返回 `400 invalid_json`，字段不符合要求时返回 `400` 和对应错误码。
 
 `POST /api/report` 可以在一次原子请求中完成任务新增或更新、活动写入、可选日程新增和 Agent 更新。活动对象必须包含 `action`。所有修改接口共用串行写入队列，避免并发请求覆盖彼此的数据。
+
+流程异常活动支持 `resolvedAt`、`resolvedBy` 和 `resolution`。同一流程后续以 `ok` 状态汇报时，未处理的 `warn` / `fail` 活动会自动标记为「后续运行成功，自动恢复」。也可以通过 `PATCH /api/activity/:id` 进行人工确认，活动中心的「待处理」计数只包含尚未确认的异常。
 
 页面也会暴露 `window.SenyuWorkbench`，供同一页面上下文的 agent 使用。它提供 `getState()`、`getHealth()`、`setState(next)`、`toggleTask(id)` 和 `createTask(task)`。Agent 中心卡片默认显示三行详情摘要，使用「展开详情」可以查看完整说明。Agent 中心的连接诊断区域只读展示最近重连、断线、同步失败和最近健康事件。
 
@@ -117,7 +119,7 @@ schtasks /Run /TN "小茗工作台守护"
 
 ## 视觉回归
 
-服务启动后运行下面的命令，可以用 ego lite 检查 795px、1280px 和桌面宽度的首页与 Agent 中心布局，并捕获长文本造成的横向溢出。回归还会确认 Agent 详情默认收起、摘要使用三行限制，以及连接诊断区域存在。
+服务启动后运行下面的命令，可以用 ego lite 检查 795px、1280px 和桌面宽度的首页与 Agent 中心布局，并捕获长文本造成的横向溢出。回归还会确认 Agent 详情默认收起、摘要使用三行限制，以及连接诊断区域存在。视觉回归会携带独立的 `healthSource=visual-regression` 和 `testRunId`，不会污染生产健康事件。
 
 ```powershell
 npm run test:visual
